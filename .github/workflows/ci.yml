@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - README.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Lint, test, build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  changes:
+    name: Detect changes
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      services: ${{ github.event_name == 'workflow_dispatch' && '["web","api"]' || steps.filter.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Shared code or the lockfile rebuilds both
+      - uses: dorny/paths-filter@v4
+        if: github.event_name == 'push'
+        id: filter
+        with:
+          filters: |
+            web:
+              - apps/web/**
+              - packages/**
+              - pnpm-lock.yaml
+            api:
+              - apps/api/**
+              - packages/**
+              - pnpm-lock.yaml
+
+  image:
+    name: Image ${{ matrix.service }}
+    needs: [verify, changes]
+    # Off until eks-infra is applied, ECR does not exist before that
+    if: needs.changes.outputs.services != '[]' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: apps/${{ matrix.service }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/eks-app/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    name: Bump GitOps
+    needs: [changes, image]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: gitops-bump
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/eks-gitops
+          ssh-key: ${{ secrets.GITOPS_DEPLOY_KEY }}
+
+      - name: Update image tags
+        env:
+          SERVICES: ${{ needs.changes.outputs.services }}
+          TAG: ${{ github.sha }}
+        run: |
+          for svc in $(echo "$SERVICES" | jq -r '.[]'); do
+            yq -i ".image.tag = \"$TAG\"" "apps/$svc.yaml"
+            # worker runs the api image
+            if [ "$svc" = "api" ]; then yq -i ".image.tag = \"$TAG\"" apps/worker.yaml; fi
+          done
+          git diff --stat
+
+      - name: Commit
+        env:
+          SERVICES: ${{ needs.changes.outputs.services }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps
+          git diff --cached --quiet && exit 0
+          git commit -m "Deploy - $(echo "$SERVICES" | jq -r 'join(", ")') ${GITHUB_SHA::7}"
+          for i in 1 2 3; do git pull --rebase && git push && exit 0; sleep 5; done
+          exit 1
