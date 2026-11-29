@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Build context is the repo root
-FROM node:24.21.0-alpine3.24 AS base
+FROM node:26.13.1-alpine3.24 AS base
 RUN npm install -g pnpm@12.23.0
 WORKDIR /app
 
@@ -17,7 +17,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN pnpm exec turbo run build --filter=@eks-app/web
 
 # Standalone output already holds the traced node_modules
-FROM node:24.21.0-alpine3.24 AS runtime
+FROM node:26.13.1-alpine3.24 AS runtime
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
 WORKDIR /app
 COPY --from=build --chown=node:node /app/apps/web/.next/standalone ./
