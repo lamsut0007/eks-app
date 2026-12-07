@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Build context is the repo root
-FROM node:24.21.0-alpine3.24 AS base
+FROM node:26.14.0-alpine3.24 AS base
 RUN npm install -g pnpm@12.23.0
 WORKDIR /app
 
@@ -22,7 +22,7 @@ FROM deps AS build
 COPY --from=prune /app/out/full/ .
 RUN pnpm exec turbo run build --filter=@eks-app/api
 
-FROM node:24.21.0-alpine3.24 AS runtime
+FROM node:26.14.0-alpine3.24 AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 # RDS CA bundle for verified TLS to PostgreSQL
